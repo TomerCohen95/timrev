@@ -1,0 +1,5 @@
+# GitHub repositories to scan for review comments (one per line)
+# Format: owner/repo
+# Example:
+# facebook/react
+# microsoft/vscode

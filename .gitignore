@@ -1,0 +1,20 @@
+# Data
+data/
+repos/
+reviews/
+__pycache__/
+*.pyc
+
+# Environment
+.env
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp

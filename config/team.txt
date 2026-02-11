@@ -1,0 +1,5 @@
+# Team members to build reviewer personas for (one per line)
+# Use GitHub username (login) or display name — both are matched
+# Example:
+# octocat
+# Mona Lisa
