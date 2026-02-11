@@ -56,20 +56,35 @@ def get_gh_token():
 
 
 def get_session(token):
-    """Create an authenticated requests session for the GitHub API."""
+    """Create an authenticated requests session with retry logic."""
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+
     s = requests.Session()
     s.headers.update({
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     })
+    retry = Retry(total=MAX_RETRIES, backoff_factor=1,
+                  status_forcelist=[500, 502, 503, 504],
+                  allowed_methods=["GET"])
+    adapter = HTTPAdapter(max_retries=retry)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
     return s
 
 
 def api_get(session, url, params=None):
     """GET with rate-limit retry and exponential backoff."""
     for attempt in range(MAX_RETRIES):
-        r = session.get(url, params=params)
+        try:
+            r = session.get(url, params=params, timeout=30)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            wait = min(2 ** attempt, 60)
+            print(f"  Connection error, retrying in {wait}s (attempt {attempt + 1}/{MAX_RETRIES}): {e}")
+            time.sleep(wait)
+            continue
         if r.status_code in (403, 429):
             retry_after = r.headers.get("Retry-After")
             if retry_after:
@@ -85,8 +100,7 @@ def api_get(session, url, params=None):
             continue
         r.raise_for_status()
         return r
-    r.raise_for_status()
-    return r
+    raise requests.exceptions.ConnectionError(f"Failed after {MAX_RETRIES} attempts: {url}")
 
 
 def paginate(session, url, params=None):
@@ -94,9 +108,14 @@ def paginate(session, url, params=None):
     params = dict(params or {})
     params.setdefault("per_page", 100)
     results = []
+    page = 0
     while url:
+        page += 1
         r = api_get(session, url, params=params)
-        results.extend(r.json())
+        batch = r.json()
+        results.extend(batch)
+        if page % 10 == 0:
+            print(f"    ...fetched {len(results)} items ({page} pages)")
         # Parse Link header for next page
         link = r.headers.get("Link", "")
         url = None
@@ -139,6 +158,12 @@ def list_all_prs(session, repo_info):
     return paginate(session, url, params={"state": "all"})
 
 
+def fetch_all_review_comments(session, repo_info):
+    """Fetch ALL inline review comments across all PRs in the repo at once."""
+    url = f"{API_BASE}/repos/{repo_info['full_name']}/pulls/comments"
+    return paginate(session, url, params={"sort": "created", "direction": "desc"})
+
+
 def fetch_reviews(session, repo_info, pr_number):
     """Fetch top-level reviews for a PR (verdict + body)."""
     url = f"{API_BASE}/repos/{repo_info['full_name']}/pulls/{pr_number}/reviews"
@@ -149,6 +174,12 @@ def fetch_review_comments(session, repo_info, pr_number):
     """Fetch inline review comments for a PR (path, line, diff_hunk, body)."""
     url = f"{API_BASE}/repos/{repo_info['full_name']}/pulls/{pr_number}/comments"
     return paginate(session, url)
+
+
+def fetch_pr(session, repo_info, pr_number):
+    """Fetch a single PR's metadata."""
+    url = f"{API_BASE}/repos/{repo_info['full_name']}/pulls/{pr_number}"
+    return api_get(session, url).json()
 
 
 def get_code_context(repo_path, commit_sha, file_path, line, context_lines=10):
@@ -312,7 +343,13 @@ def process_pr(session, repo_info, repo_path, pr, target_member):
 
 
 def process_repo(repo_info, target_member):
-    """Full pipeline for a single repo and single team member."""
+    """Full pipeline for a single repo and single team member.
+
+    Uses the repo-level review comments endpoint to fetch all comments at once,
+    filters by the target member, then fetches PR metadata and top-level reviews
+    only for PRs where the member left comments. This avoids fetching all PRs
+    individually which is prohibitively slow for large repos.
+    """
     repo_name = repo_info["name"]
     print(f"\n{'=' * 60}")
     print(f"Processing: {repo_info['full_name']} (reviewer: {target_member})")
@@ -326,29 +363,120 @@ def process_repo(repo_info, target_member):
         return []
     session = get_session(token)
 
-    print(f"  Fetching PR list...")
-    prs = list_all_prs(session, repo_info)
-    print(f"  Found {len(prs)} PRs")
+    # Fetch all inline review comments for the repo at once
+    print(f"  Fetching all review comments for repo...")
+    all_comments = fetch_all_review_comments(session, repo_info)
+    print(f"  Found {len(all_comments)} total review comments")
 
+    # Filter comments by target member and group by PR number
+    member_comments_by_pr = {}
+    for comment in all_comments:
+        if not matches_member(comment.get("user"), target_member):
+            continue
+        # Extract PR number from pull_request_url
+        pr_url = comment.get("pull_request_url", "")
+        pr_number = int(pr_url.rstrip("/").split("/")[-1]) if pr_url else None
+        if pr_number:
+            member_comments_by_pr.setdefault(pr_number, []).append(comment)
+
+    pr_numbers = sorted(member_comments_by_pr.keys())
+    print(f"  {target_member} commented on {len(pr_numbers)} PRs")
+
+    if not pr_numbers:
+        return []
+
+    # Fetch PR metadata and top-level reviews only for relevant PRs
     results = []
     completed = 0
 
-    def _process(pr):
-        return process_pr(session, repo_info, repo_path, pr, target_member)
+    def _process_pr(pr_number):
+        pr = fetch_pr(session, repo_info, pr_number)
+        head_sha = pr.get("head", {}).get("sha")
+        inline_comments = member_comments_by_pr[pr_number]
+
+        threads = []
+
+        # Fetch and process top-level reviews (verdict + body)
+        reviews = fetch_reviews(session, repo_info, pr_number)
+        for review in reviews:
+            if not matches_member(review.get("user"), target_member):
+                continue
+            body = (review.get("body") or "").strip()
+            if not body:
+                continue
+            threads.append({
+                "thread_id": review.get("id"),
+                "file_path": None,
+                "line": None,
+                "status": review.get("state"),
+                "code_context": None,
+                "reviewer_comments": [{
+                    "content": body,
+                    "published_date": review.get("submitted_at", ""),
+                }],
+                "full_conversation": [{
+                    "author": review["user"]["login"],
+                    "content": body,
+                    "published_date": review.get("submitted_at", ""),
+                }],
+            })
+
+        # Process inline comments (already fetched)
+        for comment in inline_comments:
+            body = (comment.get("body") or "").strip()
+            if not body:
+                continue
+            file_path = comment.get("path")
+            line = comment.get("line") or comment.get("original_line")
+            code_context = None
+            if file_path and line and repo_path:
+                code_context = get_code_context(repo_path, head_sha, file_path, line)
+            threads.append({
+                "thread_id": comment.get("id"),
+                "file_path": file_path,
+                "line": line,
+                "status": None,
+                "code_context": code_context,
+                "reviewer_comments": [{
+                    "content": body,
+                    "published_date": comment.get("created_at", ""),
+                }],
+                "full_conversation": [{
+                    "author": comment["user"]["login"],
+                    "content": body,
+                    "published_date": comment.get("created_at", ""),
+                }],
+            })
+
+        if not threads:
+            return None
+
+        return {
+            "pr_id": pr_number,
+            "title": pr.get("title", ""),
+            "description": (pr.get("body") or "")[:500],
+            "status": pr.get("state", ""),
+            "author": pr.get("user", {}).get("login", ""),
+            "created_date": pr.get("created_at", ""),
+            "url": pr.get("html_url", ""),
+            "source_branch": pr.get("head", {}).get("ref", ""),
+            "target_branch": pr.get("base", {}).get("ref", ""),
+            "threads": threads,
+        }
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {executor.submit(_process, pr): pr for pr in prs}
+        futures = {executor.submit(_process_pr, pr_num): pr_num for pr_num in pr_numbers}
         for future in as_completed(futures):
             completed += 1
-            if completed % 50 == 0 or completed == len(prs):
-                print(f"  Progress: {completed}/{len(prs)} PRs checked")
+            if completed % 50 == 0 or completed == len(pr_numbers):
+                print(f"  Progress: {completed}/{len(pr_numbers)} PRs checked")
             try:
                 result = future.result()
                 if result:
                     results.append(result)
             except Exception as e:
-                pr = futures[future]
-                print(f"  ERROR on PR #{pr['number']}: {e}")
+                pr_num = futures[future]
+                print(f"  ERROR on PR #{pr_num}: {e}")
 
     results.sort(key=lambda x: x.get("created_date", ""), reverse=True)
     return results
