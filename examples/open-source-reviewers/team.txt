@@ -1,0 +1,13 @@
+# Top open source code reviewers (researched 2026-02-12)
+# Selected from vercel/next.js, supabase/supabase, nodejs/node, microsoft/TypeScript
+#
+# Selection criteria:
+# - High volume of substantive inline PR review comments
+# - Relevant to JavaScript/TypeScript/Node.js/React stack
+# - Mix of project maintainers and community contributors
+# - Non-bot accounts
+jakebailey
+Andarist
+joyeecheung
+lukesandberg
+Renegade334

@@ -1,0 +1,6 @@
+# Repos to scan for open source reviewer comments
+# These are major JavaScript/TypeScript ecosystem projects with active review cultures
+vercel/next.js
+supabase/supabase
+nodejs/node
+microsoft/TypeScript
