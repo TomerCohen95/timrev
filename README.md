@@ -148,6 +148,8 @@ timrev/
 ├── data/                           # Raw comment JSON (gitignored)
 ├── repos/                          # Cloned repos (gitignored)
 ├── reviews/                        # Review output files (gitignored)
+├── examples/
+│   └── open-source-reviewers/      # Use top OSS reviewers as personas
 ├── templates/                      # Skill templates (source of truth)
 │   ├── team-review/SKILL.md
 │   └── build-team-personas/SKILL.md
@@ -158,6 +160,18 @@ timrev/
     ├── team-review/SKILL.md
     └── build-team-personas/SKILL.md
 ```
+
+---
+
+## Solo Developers: Use Open Source Reviewers
+
+Don't have a team? You can build personas from **top open source reviewers** instead — people who review PRs on Next.js, TypeScript, Node.js, and Supabase every day.
+
+See [`examples/open-source-reviewers/`](examples/open-source-reviewers/) for:
+- Pre-researched top 5 reviewers across 4 major repos
+- Example `team.txt` and `repos.txt` configs
+- Research methodology for finding top reviewers in any repo
+- Tips for naming and using open source personas
 
 ---
 
